@@ -1,0 +1,117 @@
+name: Runner trial
+
+# A measurement, not part of CI, and not for merging. It runs the whole test
+# suite on a Blacksmith macOS runner and on GitHub's macos-15 from the same
+# commit, to answer one question: would moving to Blacksmith shorten the macOS
+# suite, and by how much?
+#
+# The macos-15 runner's cost is in starting processes: about 4.4 ms for
+# /usr/bin/true and 6.7 ms for `git rev-parse HEAD`, against 0.63 ms and 1.4 ms
+# on ubuntu-24.04, with some 220,000 git processes in a run. Whether a
+# Blacksmith runner pays the same is what nobody has measured, so each job
+# times those two before it runs the suite.
+#
+# Blacksmith serves organizations only, so this runs in a fork under one. The
+# job is conditional on the owner so that pushing this branch anywhere else
+# runs nothing and waits for no runner.
+on:
+  push:
+    branches: ["trial/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    name: Suite on ${{ matrix.runner }}
+    if: github.repository_owner == 'threeringsdev'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [blacksmith-6vcpu-macos-15, macos-15]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # scripts/setup_dev_env_test.go builds the newest release tag and treats
+      # its absence as a missing capability. A fork need not carry the tags,
+      # and pushing them to one would start its release workflow, so they are
+      # read from the public repository here instead.
+      - name: Fetch the release tags
+        run: git fetch --no-tags https://github.com/dgoings/workbook.git 'refs/tags/*:refs/tags/*'
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.26.5"
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "22"
+
+      - name: Describe the machine
+        shell: bash
+        run: |
+          {
+            echo "## ${{ matrix.runner }}"
+            echo
+            echo "- chip: $(sysctl -n machdep.cpu.brand_string)"
+            echo "- cores: $(sysctl -n hw.ncpu)"
+            echo "- memory: $(( $(sysctl -n hw.memsize) / 1073741824 )) GB"
+            echo "- macOS: $(sw_vers -productVersion)"
+            echo "- $(git --version)"
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      # One at a time, 500 of each, so the figure is the cost of one start with
+      # nothing else running. Compare with the macos-15 figures at the top.
+      - name: Time process starts
+        shell: bash
+        run: |
+          time_starts() {
+            local label=$1
+            shift
+            local started finished
+            started=$(perl -MTime::HiRes=time -e 'printf "%.6f", time')
+            for _ in $(seq 500); do "$@" >/dev/null; done
+            finished=$(perl -MTime::HiRes=time -e 'printf "%.6f", time')
+            perl -e 'printf "- %s: %.2f ms each\n", $ARGV[0], ($ARGV[2] - $ARGV[1]) * 2' \
+              "${label}" "${started}" "${finished}"
+          }
+          {
+            echo
+            echo "### Process starts"
+            echo
+            time_starts "/usr/bin/true" /usr/bin/true
+            time_starts "git rev-parse HEAD" git rev-parse HEAD
+          } | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      # Reported and not required: a runner image without Chrome should still
+      # give a time for the rest of the suite, and the skip report below names
+      # what it could not run.
+      - name: Verify test capabilities
+        continue-on-error: true
+        run: scripts/check-ci-capabilities.sh
+
+      # The same command CI's Test step runs, without the variable that turns
+      # a missing capability into a failure. The step's own duration in the
+      # run's log is the number this trial is for.
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          started=$(date +%s)
+          status=0
+          go test ./... -json -timeout 75m | go run ./scripts/skipreport || status=$?
+          finished=$(date +%s)
+          {
+            echo
+            echo "### Suite"
+            echo
+            echo "- whole suite: $(( (finished - started) / 60 )) min $(( (finished - started) % 60 )) s, exit ${status}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+          exit "${status}"
